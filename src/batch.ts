@@ -12,6 +12,8 @@ import {
 export interface BatchOptions<K> {
   /** Flush immediately once this many unique keys are queued. @default 50 */
   maxBatchSize?: number;
+  /** Maximum number of unsettled batchFn calls. Excess batches wait in FIFO order. @default unbounded */
+  maxConcurrentBatches?: number;
   /** Maximum milliseconds to accumulate keys before flushing. @default 10 */
   maxWindowMs?: number;
   /** Deterministic key serializer used to deduplicate keys and match `Map` responses. @default serializeKey */
@@ -44,9 +46,9 @@ class BatchItemError {
 const DEFAULT_MAX_BATCH_SIZE = 50;
 const DEFAULT_MAX_WINDOW_MS = 10;
 
-function validateBatchSize(value: number): void {
+function validateBatchSize(name: string, value: number): void {
   if (!Number.isSafeInteger(value) || value < 1) {
-    throw new RangeError('maxBatchSize must be a positive safe integer');
+    throw new RangeError(`${name} must be a positive safe integer`);
   }
 }
 
@@ -77,6 +79,9 @@ function isReadonlyMap<K, V>(value: unknown): value is ReadonlyMap<K, V> {
 export class BatchFlight<K, V> {
   private readonly batchFn: BatchLoader<K, V>;
   private readonly maxBatchSize: number;
+  private readonly maxConcurrentBatches: number;
+  private readonly waiting: PendingKey<K, V>[][] = [];
+  private active = 0;
   private readonly maxWindowMs: number;
   private readonly timeoutMs?: number;
   private readonly keySerializer: (key: K) => string;
@@ -90,14 +95,18 @@ export class BatchFlight<K, V> {
     this.timeoutMs = options.timeoutMs;
     this.keySerializer = options.keySerializer ?? ((key) => serializeKey(key));
 
-    validateBatchSize(this.maxBatchSize);
+    validateBatchSize('maxBatchSize', this.maxBatchSize);
+    if (options.maxConcurrentBatches !== undefined) {
+      validateBatchSize('maxConcurrentBatches', options.maxConcurrentBatches);
+    }
+    this.maxConcurrentBatches = options.maxConcurrentBatches ?? Infinity;
     validateNonNegativeDuration('maxWindowMs', this.maxWindowMs);
     validateNonNegativeDuration('timeoutMs', this.timeoutMs);
   }
 
-  /** Returns the number of unique keys currently queued for the next batch flush. */
+  /** Queued entries across all waiting batches and the current window, excluding active work. */
   get pendingCount(): number {
-    return this.pending.size;
+    return this.waiting.reduce((count, batch) => count + batch.length, this.pending.size);
   }
 
   /** Queues `key` for the next batch flush and resolves with its individual value. */
@@ -197,9 +206,22 @@ export class BatchFlight<K, V> {
 
     const entries = Array.from(this.pending.values());
     this.pending.clear();
-    const keys = entries.map(({ key }) => key);
+    if (this.active >= this.maxConcurrentBatches) {
+      this.waiting.push(entries);
+      return;
+    }
+    this.startBatch(entries);
+  }
 
-    void this.executeBatch(entries, keys);
+  private startBatch(entries: PendingKey<K, V>[]): void {
+    this.active++;
+    void this.executeBatch(entries, entries.map(({ key }) => key));
+  }
+
+  private releaseSlot(): void {
+    this.active--;
+    const next = this.waiting.shift();
+    if (next) this.startBatch(next);
   }
 
   /**
@@ -212,7 +234,7 @@ export class BatchFlight<K, V> {
       this.flushTimer = undefined;
     }
 
-    const count = this.pending.size;
+    const count = this.pendingCount;
     if (count === 0) {
       return 0;
     }
@@ -220,6 +242,10 @@ export class BatchFlight<K, V> {
     const entries = Array.from(this.pending.values());
     this.pending.clear();
     const rejection = reason !== undefined ? reason : new Error('BatchFlight cleared');
+    for (const batch of this.waiting) {
+      for (const entry of batch) entry.reject(rejection);
+    }
+    this.waiting.length = 0;
     for (const entry of entries) {
       entry.reject(rejection);
     }
@@ -308,6 +334,9 @@ export class BatchFlight<K, V> {
       return this.batchFn(keys, signal);
     });
 
+    // A timeout rejects callers, but a loader ignoring the signal may still be running.
+    const release = () => this.releaseSlot();
+    void operation.then(release, release);
     return raceWithAbort(operation, signal, abortReason).finally(() => {
       if (timeoutTimer !== undefined) {
         clearTimeout(timeoutTimer);

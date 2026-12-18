@@ -352,6 +352,7 @@ Accumulates individual `.load(key)` calls over a sliding window (`maxWindowMs`) 
 ```ts
 interface BatchOptions<K> {
   maxBatchSize?: number; // default: 50 (positive safe integer)
+  maxConcurrentBatches?: number; // default: unbounded (positive safe integer)
   maxWindowMs?: number;  // default: 10 (finite >= 0)
   keySerializer?: (key: K) => string; // default: serializeKey
   timeoutMs?: number;    // default: undefined (finite >= 0)
@@ -381,7 +382,8 @@ class BatchFlight<K, V> {
 3. **Map response matching**: When `batchFn` returns a `Map` (or `ReadonlyMap`), keys are indexed through `keySerializer` (default `serializeKey`), so equivalent object keys still match across serialization boundaries. Missing keys reject or return per-item `Error`s rather than throwing across sibling keys.
 4. **Per-item errors**: Values in `Array` or `Map` that are `instanceof Error` reject only that key in `.load()`, and resolve as `Error` instances at the corresponding index in `.loadMany()`.
 5. **Empty input**: `loadMany([])` resolves immediately to `[]` without starting a flush timer or calling `batchFn`.
-6. **Batch timer & lifecycle**: Flush timers call `.unref()` so idle batches do not hold the Node.js event loop open. `flush()` dispatches the queued batch immediately without awaiting `batchFn` completion (callers still await their `load()` / `loadMany()` promises). `clear(reason?)` cancels the pending timer, rejects queued waiters, and returns the deduplicated unique-key count for queued entries only (it does not abort an already-running `batchFn`).
+6. **Batch concurrency**: `maxConcurrentBatches` limits simultaneous `batchFn` calls per loader. Flushed batches wait in FIFO order. The timeout starts at dispatch. If a loader ignores its abort signal, it keeps its slot until it settles, even after callers time out.
+7. **Batch lifecycle**: `flush()` ends the current window immediately. `pendingCount` and `clear(reason?)` cover both the current window and batches waiting for a slot, with deduplication within each window. Clearing rejects those waiters without aborting active calls.
 
 ### Safe SQL `WHERE id IN (...)` / `ANY($1)` pattern
 

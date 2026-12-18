@@ -21,6 +21,73 @@ describe('BatchFlight', () => {
     expect(() => new BatchFlight(loader, { timeoutMs: -1 })).toThrow(RangeError);
   });
 
+  it('requires a positive safe integer for maxConcurrentBatches', () => {
+    for (const cap of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(() => new BatchFlight(async () => [], { maxConcurrentBatches: cap }))
+        .toThrow(/maxConcurrentBatches/);
+    }
+  });
+
+  it('drains flushed batches in FIFO order as slots free up, even on errors', async () => {
+    const starts: number[] = [];
+    const release: Array<() => void> = [];
+    const batch = new BatchFlight<number, number>(async ([key]) => {
+      starts.push(key);
+      await new Promise<void>((resolve) => { release[key] = resolve; });
+      if (key === 2) throw new Error('failed');
+      return [key];
+    }, { maxBatchSize: 1, maxConcurrentBatches: 2 });
+
+    const results = Promise.allSettled([1, 2, 3, 4].map((key) => batch.load(key)));
+    await flushMicrotasks();
+    expect(starts).toEqual([1, 2]);
+    release[2]();
+    await flushMicrotasks();
+    expect(starts).toEqual([1, 2, 3]);
+    release[1]();
+    await flushMicrotasks();
+    expect(starts).toEqual([1, 2, 3, 4]);
+    release[3]();
+    release[4]();
+    expect((await results).map((r) => r.status)).toEqual(['fulfilled', 'rejected', 'fulfilled', 'fulfilled']);
+  });
+
+  it('clears waiting batches and the current window without cancelling active work', async () => {
+    let finish!: () => void;
+    const loader = vi.fn(async (keys: readonly number[]) => {
+      await new Promise<void>((resolve) => { finish = resolve; });
+      return keys;
+    });
+    const batch = new BatchFlight(loader, { maxBatchSize: 2, maxConcurrentBatches: 1 });
+    const active = batch.load(1);
+    batch.flush();
+    const waiting = Promise.allSettled([2, 2, 3, 4].map((key) => batch.load(key)));
+    expect(batch.pendingCount).toBe(3);
+    expect(batch.clear('stop')).toBe(3);
+    expect(batch.pendingCount).toBe(0);
+    expect(await waiting).toEqual(Array(4).fill({ status: 'rejected', reason: 'stop' }));
+    finish();
+    await expect(active).resolves.toBe(1);
+    expect(loader).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a slot until the loader settles even if the caller timed out', async () => {
+    vi.useFakeTimers();
+    let finish!: () => void;
+    const loader = vi.fn(async (keys: readonly number[]) => {
+      if (keys[0] === 1) await new Promise<void>((resolve) => { finish = resolve; });
+      return keys;
+    });
+    const batch = new BatchFlight(loader, { maxBatchSize: 1, maxConcurrentBatches: 1, timeoutMs: 10 });
+    const timedOut = expect(batch.load(1)).rejects.toThrow();
+    const next = batch.load(2);
+    await vi.advanceTimersByTimeAsync(20);
+    await timedOut;
+    expect(loader).toHaveBeenCalledTimes(1);
+    finish();
+    await expect(next).resolves.toBe(2);
+  });
+
   it('flushes calls at the end of the time window', async () => {
     vi.useFakeTimers();
     const batches: number[][] = [];

@@ -19,6 +19,25 @@ interface UserRecord {
 }
 
 describe('integration: StampedeShield + BatchFlight + serializeKey N+1 repository pipeline', () => {
+  it('limits concurrent repository calls across independent cache misses', async () => {
+    const shield = new StampedeShield<number>(new MemoryCacheAdapter<number>(100));
+    let active = 0;
+    let peak = 0;
+    const loader = new BatchFlight<number, number>(async (keys) => {
+      peak = Math.max(peak, ++active);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      active--;
+      return keys;
+    }, { maxBatchSize: 2, maxConcurrentBatches: 2 });
+
+    const keys = Array.from({ length: 12 }, (_, index) => index);
+    const results = await Promise.all(keys.map((key) =>
+      shield.getOrSet(String(key), () => loader.load(key), { ttlMs: 1_000 }),
+    ));
+    expect(results).toEqual(keys);
+    expect(peak).toBe(2);
+  });
+
   it('serves cached keys from StampedeShield and batches remaining uncached misses once per window', async () => {
     const cache = new MemoryCacheAdapter<UserRecord>(100);
     const shield = new StampedeShield<UserRecord>(cache);
